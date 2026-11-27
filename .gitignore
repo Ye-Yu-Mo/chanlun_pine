@@ -1,7 +1,11 @@
-*.md
+# 本地草稿/笔记（项目文档请用明确文件名并提交，如 README.md / CHANGELOG.md）
+*.local.md
+*.draft.md
+
+# 本地 MCP 测试环境
 .mcp.json
-mcp-test/pine_ref_test.py
-mcp-test/pyproject.toml
-mcp-test/run_test.sh
-mcp-test/test_mcp.py
-mcp-test/uv.lock
+mcp-test/
+
+# macOS / 日志
+.DS_Store
+*.log

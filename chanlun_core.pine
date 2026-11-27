@@ -1,5 +1,7 @@
 //@version=6
-// 缠论核心 v1.2.1 - 修复历史段前视/死循环 + 清理失效绘图 + 分型标记默认关闭
+// 缠论核心 v1.2.1 (2026-11-27) - 修复历史段前视/死循环 + 清理失效绘图 + 分型标记默认关闭
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Ye-Yu-Mo
 // 遵循禅师原文"教你炒股票"系列定义
 
 indicator("缠论 - 分型与笔 [Chanlun Core]", "缠论核心", overlay=true, max_labels_count=500, max_lines_count=500, max_boxes_count=500)
