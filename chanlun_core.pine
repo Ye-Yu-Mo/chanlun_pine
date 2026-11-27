@@ -1,5 +1,5 @@
 //@version=6
-// 缠论核心 v1.2.0 - M1-M6: 笔构建重写（两阶段扫描）+ 全链路缠论
+// 缠论核心 v1.2.1 - 修复历史段前视/死循环 + 清理失效绘图 + 分型标记默认关闭
 // 遵循禅师原文"教你炒股票"系列定义
 
 indicator("缠论 - 分型与笔 [Chanlun Core]", "缠论核心", overlay=true, max_labels_count=500, max_lines_count=500, max_boxes_count=500)
@@ -167,7 +167,7 @@ type Prediction
 
 // 调试开关（默认关闭，测试用）
 bool showContainmentDebug = input.bool(false, "显示包含处理过程", group="调试", tooltip="开启后高亮被合并的K线，显示合并前后对比")
-bool showFractalLabels    = input.bool(true,  "显示分型文字标签",  group="调试", tooltip="显示顶/底分型的文字标签。关闭后只保留三角标记")
+bool showFractalLabels    = input.bool(false, "显示分型标记",  group="调试", tooltip="显示分型的 ▼顶 / ▲底 标记。默认关闭，避免原始分型（含同向相邻分型）遮挡笔和中枢；笔/中枢计算不受此开关影响")
 bool showBuildBiDebugInput = input.bool(false, "显示 buildBi 诊断日志", group="调试",
     tooltip="在 needFullRebuild 时打印 buildBi 两阶段扫描的诊断日志，用于验证笔构建逻辑。默认关闭，测试场景 A/B/C 时开启")
 
@@ -304,55 +304,6 @@ mergeTwoBars(bar1, bar2, direction) =>
       bar2.close,
       direction
     )
-
-// ============================================================
-// 功能4: 主包含处理循环 - processContainment()
-// ============================================================
-
-// @function  对原始K线序列做包含处理（批量版本，符合TODO-M1规范）
-// @param     bars array<MergedBar> - 原始K线数组（初始 mergedCount=1）
-// @returns   array<MergedBar> - 包含处理后的K线数组（无相邻包含关系）
-//
-// 算法（一趟扫描 + 回溯）：
-// 1. 从左到右遍历 bars
-// 2. 对于 bars[i] 和 bars[i-1]：
-//    a. 无包含关系 → i++，继续下一根
-//    b. 有包含关系 → 用 bars[i-2] 和 bars[i-1] 判断趋势方向
-//       - 合并 bars[i-1] 和 bars[i] 为 newBar
-//       - 把 newBar 放回位置 i-1，删除位置 i
-//       - 回退 i（i--），检查 newBar 与 bars[i-2] 是否有新包含关系
-// 3. 直到 i 遍历完所有 bars
-//
-// 时间复杂度：O(n) —— 每根K线最多被合并一次
-// 注意：此函数会修改传入的数组（Pine Script 数组是引用传递）
-processContainment(bars) =>
-    if bars.size() < 2
-        bars
-
-    i = 1
-    while i < bars.size()
-        prev = bars.get(i - 1)
-        curr = bars.get(i)
-
-        if hasContainment(prev, curr)
-            // 用再前一根非包含K线判断趋势方向
-            dir = TrendDirection.UP
-            if i >= 2
-                prevPrev = bars.get(i - 2)
-                dir := getTrendDirection(prevPrev, prev)
-
-            // 合并并原地替换
-            merged = mergeTwoBars(prev, curr, dir)
-            bars.set(i - 1, merged)
-            bars.remove(i)
-
-            // 回退一步检查连锁包含（合并后的新K线可能与再前一根产生新包含）
-            if i > 1
-                i := i - 1
-        else
-            i := i + 1
-
-    bars
 
 // ============================================================
 // 功能2a: 分型检测 - identifyFractals()
@@ -724,6 +675,11 @@ detectTrendBeiChi(strokes, zhongShuList, histValues, areaRatioThreshold) =>
         if zsIdx < zsN
             firstZSAfter.set(k, zsIdx)
 
+    // Step 3b: 预计算每笔 MACD 面积（避免 O(m²) 双循环内重复累加）
+    areaByStroke = array.new<float>()
+    for k = 0 to n - 1
+        areaByStroke.push(math.abs(calcMacdArea(strokes.get(k), histValues, macdAbsoluteInput)))
+
     // Step 4: 跨中枢比较同向趋势笔对
     // 用预计算表替代原来的内层 O(z) 中枢扫描，总复杂度 O(m²) 每对 O(1)
     m = trendIndices.size()
@@ -748,8 +704,8 @@ detectTrendBeiChi(strokes, zhongShuList, histValues, areaRatioThreshold) =>
             if not hasZS
                 continue
 
-            areaA = math.abs(calcMacdArea(a, histValues, macdAbsoluteInput))
-            areaB = math.abs(calcMacdArea(b, histValues, macdAbsoluteInput))
+            areaA = areaByStroke.get(aIdx)
+            areaB = areaByStroke.get(bIdx)
 
             if areaA <= 0 or areaB <= 0
                 continue
@@ -790,6 +746,12 @@ detectTrendBeiChi(strokes, zhongShuList, histValues, areaRatioThreshold) =>
 detectConsolidationBeiChi(strokes, zhongShuList, histValues, areaRatioThreshold) =>
     signals = array.new<BeiChiSignal>()
 
+    // 预计算每笔 MACD 面积，避免在不同中枢/不同 i 上重复累加
+    n = strokes.size()
+    areaByStroke = array.new<float>()
+    for k = 0 to n - 1
+        areaByStroke.push(math.abs(calcMacdArea(strokes.get(k), histValues, macdAbsoluteInput)))
+
     for zs in zhongShuList
         endLimit = zs.endStrokeIdx - 2
         for i = zs.startStrokeIdx to endLimit
@@ -799,8 +761,8 @@ detectConsolidationBeiChi(strokes, zhongShuList, histValues, areaRatioThreshold)
             if a.dir != b.dir
                 continue
 
-            areaA = math.abs(calcMacdArea(a, histValues, macdAbsoluteInput))
-            areaB = math.abs(calcMacdArea(b, histValues, macdAbsoluteInput))
+            areaA = areaByStroke.get(i)
+            areaB = areaByStroke.get(i + 2)
 
             if areaA <= 0 or areaB <= 0
                 continue
@@ -1071,47 +1033,52 @@ getStopLossForSignal(sType, entryPrice, refPrice, zd, zg, atrValue) =>
 // 功能12d: 趋势状态检测 - getTrendState()
 // ============================================================
 
-// @function  基于最近 N 笔的区间比较判断当前趋势状态
+// @function  基于最近 N 笔的区间比较判断趋势状态（可指定截止 bar，避免前视）
 // @param     strokes array<Stroke> - 笔数组
 // @param     lookback int - 比较窗口大小（默认 5）
+// @param     asOfBarIndex int - 只统计终点不晚于该原始 bar 的笔（历史信号用）
 // @returns   string - "上升" / "下降" / "盘整"
 //
 // 算法：取最近 lookback 笔的最高高点和最低低点，与之前 lookback 笔比较。
 // - 近期高点 > 前期高点 AND 近期低点 > 前期低点 → "上升"
 // - 近期高点 < 前期高点 AND 近期低点 < 前期低点 → "下降"
-// - 其他 → "盘整"
-getTrendState(strokes, lookback) =>
+// - 其他或数据不足 → "盘整"
+getTrendState(strokes, lookback, asOfBarIndex) =>
+    // 只统计终点不晚于 asOfBarIndex 的笔，避免用未来笔判断历史信号的状态
     n = strokes.size()
-    if n < lookback * 2
-        "盘整"
+    while n > 0 and strokes.get(n - 1).endOrigIndex > asOfBarIndex
+        n := n - 1
 
-    count = math.min(lookback, math.floor(n / 2))
-    recentStart = n - count
+    // Pine 没有提前返回：用 result 显式承载"数据不足"的默认值
+    string result = "盘整"
+    if n >= lookback * 2
+        count = lookback
+        recentStart = n - count
 
-    // 近期区间
-    recentHigh = -1e18
-    recentLow  =  1e18
-    for i = recentStart to n - 1
-        [sLow, sHigh] = getStrokeRange(strokes.get(i))
-        recentHigh := math.max(recentHigh, sHigh)
-        recentLow  := math.min(recentLow, sLow)
+        // 近期区间
+        recentHigh = -1e18
+        recentLow  =  1e18
+        for i = recentStart to n - 1
+            [sLow, sHigh] = getStrokeRange(strokes.get(i))
+            recentHigh := math.max(recentHigh, sHigh)
+            recentLow  := math.min(recentLow, sLow)
 
-    // 前期区间
-    priorStart = math.max(0, recentStart - count)
-    priorEnd   = recentStart - 1
-    priorHigh  = -1e18
-    priorLow   =  1e18
-    for i = priorStart to priorEnd
-        [sLow, sHigh] = getStrokeRange(strokes.get(i))
-        priorHigh := math.max(priorHigh, sHigh)
-        priorLow  := math.min(priorLow, sLow)
+        // 前期区间
+        priorStart = recentStart - count
+        priorEnd   = recentStart - 1
+        priorHigh  = -1e18
+        priorLow   =  1e18
+        for i = priorStart to priorEnd
+            [sLow, sHigh] = getStrokeRange(strokes.get(i))
+            priorHigh := math.max(priorHigh, sHigh)
+            priorLow  := math.min(priorLow, sLow)
 
-    if recentHigh > priorHigh and recentLow > priorLow
-        "上升"
-    else if recentHigh < priorHigh and recentLow < priorLow
-        "下降"
-    else
-        "盘整"
+        if recentHigh > priorHigh and recentLow > priorLow
+            result := "上升"
+        else if recentHigh < priorHigh and recentLow < priorLow
+            result := "下降"
+
+    result
 
 // ============================================================
 // 功能12e: 信号质量评分 - scoreSignal()
@@ -1404,17 +1371,19 @@ computePredictions(strokes, zhongShuList, trendBCSignals, allFilteredSignals) =>
 
 // --- 持久化数据 ---
 // mergedBars: 包含处理后的K线序列，增量构建
-// mergedHighMap / mergedLowMap / mergedCountMap: 原始 bar_index → 合并后属性的映射表
-// fractals: 原始分型序列（未经交替过滤，仅用于 plotshape 三角标记和文字标签）
+// mergedHighMap / mergedCountMap: 原始 bar_index → 合并后高点 / 合并根数（调试用）
+// fractals: 原始分型序列（未经交替过滤，用于▼/▲文字标签）
 var array<MergedBar> mergedBars      = array.new<MergedBar>()
 var array<float>    mergedHighMap    = array.new<float>()
-var array<float>    mergedLowMap     = array.new<float>()
 var array<int>      mergedCountMap   = array.new<int>()
 var array<Fractal>  fractals         = array.new<Fractal>()
 var array<Stroke>   strokes          = array.new<Stroke>()
 var array<ZhongShu> zhongShuList     = array.new<ZhongShu>()
 var array<int>      barTimes         = array.new<int>()  // 每根原始 bar 的 time 时间戳
+var array<float>    barCloses        = array.new<float>()  // 每根原始 bar 的 close
 var array<float>    macdHistValues   = array.new<float>()  // 每根原始 bar 的 MACD 柱值
+var array<float>    maTrendValues    = array.new<float>()  // 每根原始 bar 的 MA 趋势值
+var array<float>    atrValues        = array.new<float>()  // 每根原始 bar 的 ATR 值
 var array<BeiChiSignal> trendBeiChiSignals = array.new<BeiChiSignal>()  // 趋势背驰信号
 var array<BeiChiSignal> consolidBeiChiSignals = array.new<BeiChiSignal>()  // 盘整背驰信号
 var array<TradingSignal> firstSignals        = array.new<TradingSignal>()  // 第一类买卖点 B1/S1
@@ -1433,6 +1402,9 @@ if barstate.isconfirmed
     )
     mergedBars.push(rawBar)
     barTimes.push(time)
+    barCloses.push(close)
+    maTrendValues.push(maTrendValue)
+    atrValues.push(atrCurrent)
     [_, _, macdHist] = ta.macd(close, macdFastInput, macdSlowInput, macdSignalInput)
     macdHistValues.push(macdHist)
 
@@ -1464,21 +1436,19 @@ if barstate.isconfirmed
 bool needFullRebuild = barstate.islastconfirmedhistory or (barstate.isconfirmed and not barstate.ishistory)
 
 if needFullRebuild
-    // 构建映射表：每个原始 bar_index → {合并后high, 合并后low, 合并K线包含的原始K线数}
+    // 构建映射表：每个原始 bar_index → {合并后high, 合并K线包含的原始K线数}（仅调试用）
     mergedHighMap.clear()
-    mergedLowMap.clear()
     mergedCountMap.clear()
 
     for mb in mergedBars
         for j = 0 to mb.mergedCount - 1
             mergedHighMap.push(mb.high)
-            mergedLowMap.push(mb.low)
             mergedCountMap.push(mb.mergedCount)
 
     // 识别所有分型 → 不再预过滤（同向分型处理已内化到 buildBi）
     rawFractals = identifyFractals(mergedBars)
 
-    // fractals 数组仅用于 plotshape 分型三角标记，使用原始分型即可
+    // fractals 数组用于 ▼/▲ 分型标签，使用原始分型即可
     fractals.clear()
     for f in rawFractals
         fractals.push(f)
@@ -1535,10 +1505,12 @@ if needFullRebuild
     sn = secondSignals.size()
     infinity = 99999999
 
+    // 归并全部信号：显示开关只在渲染阶段过滤。
+    // 若在这里用 showB3/showB2 把指针置为 infinity，while 条件仍会因 ti/si 未推进而死循环。
     while fi < fn or ti < tn or si < sn
         fb = fi < fn ? firstSignals.get(fi).barIndex : infinity
-        tb = showB3Input and ti < tn ? thirdSignals.get(ti).barIndex : infinity
-        sb = showB2Input and si < sn ? secondSignals.get(si).barIndex : infinity
+        tb = ti < tn ? thirdSignals.get(ti).barIndex : infinity
+        sb = si < sn ? secondSignals.get(si).barIndex : infinity
 
         if fb <= tb and fb <= sb
             allRaw.push(firstSignals.get(fi))
@@ -1560,22 +1532,10 @@ if needFullRebuild
 // VISUALIZATION - TDD 验证
 // ============================================================
 
-// --- 1. 包含处理后K线的高低点连线 ---
-// O(1) 查表：从预构建的映射表读取合并后高低点
-// 映射表在 barstate.islastconfirmedhistory 时一次性构建，之后直接索引访问
-var float displayHigh = na
-var float displayLow  = na
-
-if bar_index < mergedHighMap.size()
-    displayHigh := mergedHighMap.get(bar_index)
-    displayLow  := mergedLowMap.get(bar_index)
-else
-    // 映射表尚未构建（历史加载中）或当前 bar 是实时未确认K线
-    displayHigh := high
-    displayLow  := low
-
-plot(displayHigh, "合并后高点", color=color.new(color.blue, 60), linewidth=1, trackprice=false)
-plot(displayLow,  "合并后低点", color=color.new(color.blue, 60), linewidth=1, trackprice=false)
+// --- 1. 合并后K线高低点连线 ---
+// 已移除：plot() 的历史值在处理当根 bar 时即固定，而合并结果要到最后一根历史
+// bar 才最终确定，无法回溯重绘；历史段会退化成原始 high/low，产生误导。
+// 包含处理过程改由下方「调试模式」的橙色背景 + X合 标签体现（受 Pine 逐 bar 执行限制，仅实时 bar 收盘后生效）。
 
 // --- 2. 笔的画线 ---
 // 策略：在 needFullRebuild 时删除所有旧线/旧标签，重新创建。
@@ -1703,7 +1663,7 @@ if needFullRebuild
 
 // --- 3b. 背驰信号标记 ---
 // 策略：在 needFullRebuild 时删除旧标签，重新创建。
-// 趋势背驰：红色"顶背"/绿色"底背"标签 + plotshape 箭头
+// 趋势背驰：红色"顶背"/绿色"底背"标签
 // 盘整背驰：蓝色/橙色较小标签，独立开关控制
 var array<label> beiChiLabels = array.new<label>()
 
@@ -1766,17 +1726,18 @@ if needFullRebuild
         oldLabel.delete()
     signalLabels.clear()
 
-    // M4: 趋势状态（依赖 strokes，循环中不变，只算一次）
-    string trendState = "盘整"
-    if showSignalQualityInput
-        trendState := getTrendState(strokes, 5)
-
     for sig in allFilteredSignals
         // 买点/卖点总开关
         isBuy  = sig.sType == SignalType.B1 or sig.sType == SignalType.B2 or sig.sType == SignalType.B3
         isSell = sig.sType == SignalType.S1 or sig.sType == SignalType.S2 or sig.sType == SignalType.S3
 
         if (isBuy and not showBuySignalsInput) or (isSell and not showSellSignalsInput)
+            continue
+
+        // 第二/三类买卖点独立显示开关：只隐藏标签，不影响预判、间距与告警
+        if (sig.sType == SignalType.B2 or sig.sType == SignalType.S2) and not showB2Input
+            continue
+        if (sig.sType == SignalType.B3 or sig.sType == SignalType.S3) and not showB3Input
             continue
 
         sigTime = barTimes.get(sig.barIndex)
@@ -1793,25 +1754,29 @@ if needFullRebuild
 
         sigStyle = isBuy ? label.style_label_up : label.style_label_down
 
-        // M4: 信号质量评分
+        // M4: 信号质量评分（趋势状态截止到信号当根，避免前视）
+        // 即使关闭评分显示，只要设置了最低质量阈值也需计算，保证过滤逻辑一致
         int qualityScore = 0
-        if showSignalQualityInput
+        if showSignalQualityInput or minSignalQualityInput > 0
+            string sigTrendState = getTrendState(strokes, 5, sig.barIndex)
             qualityScore := scoreSignal(sig.sType, sig.refIndex, sig.barIndex,
-              trendBeiChiSignals, zhongShuList, trendState)
+              trendBeiChiSignals, zhongShuList, sigTrendState)
 
-        // M4: MA 趋势过滤
+        // M4: MA 趋势过滤（用信号当根的 close / MA，避免前视）
         bool maFiltered = false
         if showMATrendFilterInput
-            if (isBuy and close <= maTrendValue) or (isSell and close >= maTrendValue)
+            sigClose = sig.barIndex < barCloses.size() ? barCloses.get(sig.barIndex) : close
+            sigMa    = sig.barIndex < maTrendValues.size() ? maTrendValues.get(sig.barIndex) : maTrendValue
+            if (isBuy and sigClose <= sigMa) or (isSell and sigClose >= sigMa)
                 maFiltered := true
 
         // M4: 颜色覆盖（MA 过滤 → 整体变灰）
         if maFiltered
             sigColor := color.new(color.gray, 50)
 
-        // M4: 最低质量阈值 + MA 过滤守卫
+        // M4: 最低质量阈值（与是否显示评分无关）
         bool shouldRender = true
-        if showSignalQualityInput and minSignalQualityInput > 0 and qualityScore < minSignalQualityInput
+        if minSignalQualityInput > 0 and qualityScore < minSignalQualityInput
             shouldRender := false
 
         if shouldRender
@@ -1838,7 +1803,11 @@ if needFullRebuild
                 zd = sig.refIndex < zhongShuList.size() ? zhongShuList.get(sig.refIndex).initialZD : na
                 zg = sig.refIndex < zhongShuList.size() ? zhongShuList.get(sig.refIndex).initialZG : na
 
-                slPrice := getStopLossForSignal(sig.sType, sig.price, refPrice, zd, zg, atrCurrent)
+                // 止损用信号当根的 ATR，避免历史信号使用当前 ATR 的前视
+                sigAtr = sig.barIndex < atrValues.size() ? atrValues.get(sig.barIndex) : atrCurrent
+                if na(sigAtr)
+                    sigAtr := atrCurrent  // ATR 预热期兜底
+                slPrice := getStopLossForSignal(sig.sType, sig.price, refPrice, zd, zg, sigAtr)
 
             // M3+M4: 构建标签文字
             sigTypeName = switch sig.sType
@@ -1878,7 +1847,7 @@ if needFullRebuild
 
 // --- 4c. 分型文字标签 ---
 // 策略：与笔线/中枢/背驰/信号标签一致，needFullRebuild 时删除重建。
-// plotshape 三角标记保持声明式（不泄漏）。
+// 三角方向符号并入标签文字（▼顶 / ▲底），避免 plotshape 无法回溯历史的问题。
 if needFullRebuild
     for oldLabel in fractalLabels
         oldLabel.delete()
@@ -1890,7 +1859,7 @@ if needFullRebuild
             if f.fType == FractalType.TOP
                 fractalLabels.push(label.new(
                   fTime, f.price,
-                  "顶",
+                  "▼ 顶",
                   style=label.style_label_down,
                   color=color.red,
                   textcolor=color.white,
@@ -1901,7 +1870,7 @@ if needFullRebuild
             else if f.fType == FractalType.BOTTOM
                 fractalLabels.push(label.new(
                   fTime, f.price,
-                  "底",
+                  "▲ 底",
                   style=label.style_label_up,
                   color=color.green,
                   textcolor=color.white,
@@ -2051,25 +2020,14 @@ if barstate.isrealtime
             )
 
 // --- 7. 分型标记 ---
-// 顶分型：红色▼三角 + "顶"文字标签，画在K线上方
-// 底分型：绿色▲三角 + "底"文字标签，画在K线下方
-// plotshape 提供轻量级三角标记，label.new 提供清晰的中文文字
-isTopFractal    = false
-isBottomFractal = false
-
-for f in fractals
-    if f.originalIndex == bar_index
-        isTopFractal    := f.fType == FractalType.TOP
-        isBottomFractal := f.fType == FractalType.BOTTOM
-        break
-
-plotshape(isTopFractal, "顶分型", shape.triangledown, location.abovebar, color.red, size=size.small, offset=0)
-plotshape(isBottomFractal, "底分型", shape.triangleup, location.belowbar, color.green, size=size.small, offset=0)
+// 分型标记已并入 4c 的 label（▼顶 / ▲底）。
+// 原 plotshape + fractals 逐 bar 匹配方案的问题：fractals 在最后一根历史 bar 才填充，
+// 而 plotshape 的历史值在处理当根 bar 时已固定，无法回溯，历史段不会显示三角。
 
 // --- 8. 调试模式：包含处理前后对比 ---
 // 关闭调试模式时，所有辅助元素隐藏，不影响正常看图
 //
-// 原始K线高低点（半透明点状，用于与合并后蓝色实线对比）
+// 原始K线高低点（半透明点状，用于观察包含处理过程）
 plot(
   showContainmentDebug ? high : na,
   "原始高点",
