@@ -175,7 +175,7 @@ bool showBuildBiDebugInput = input.bool(false, "显示 buildBi 诊断日志", gr
 
 // --- 笔设置 (M2) ---
 int   minBarsForBiInput     = input.int(5,    "笔最少K线数 (含分型)", minval=2, maxval=10, group="笔设置",
-    tooltip="每笔至少跨越的处理后K线数（无包含关系），含两端分型K线。禅师原文要求≥5。ETF/分钟图可放宽至3-4")
+    tooltip="每笔至少跨越的合并后K线数（无包含关系），含两端分型K线。禅师原文要求≥5；建议保持≥5（低于5仅用于实验），笔太密时优先调高「笔最小价格变化」")
 float minBiPriceChangeInput = input.float(0.0, "笔最小价格变化 (%)", minval=0.0, maxval=20.0, step=0.1, group="笔设置",
     tooltip="过滤价格变化不足的噪音笔，0=不过滤。建议 A股个股 0.5-1.0%，ETF 0.2-0.5%")
 bool  showBiLabelInput      = input.bool(false, "显示笔信息标签", group="笔设置",
@@ -353,7 +353,7 @@ identifyFractals(mergedBars) =>
 
 // @function  从原始分型序列构建笔序列（两阶段扫描：定起点 + 定终点）
 // @param     rawFractals array<Fractal> - 原始分型数组（未经交替过滤）
-// @param     minMergedBars int - 每笔至少跨越的处理后K线数
+// @param     minMergedBars int - 每笔至少跨越的合并后K线数（无包含关系）
 // @param     minPriceChangePct float - 最小价格变化百分比（0 = 不过滤）
 // @returns   array<Stroke> - 笔数组
 //
